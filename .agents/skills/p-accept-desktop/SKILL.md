@@ -1,5 +1,5 @@
 ---
-name: p-accept
+name: p-accept-desktop
 description: 在 Codex 桌面项目内评估论文录用概率，检索往年录用论文、补充参考 PDF、分派匿名评审及恢复 P-Accept 报告。适用于投稿前评估和盲审请求。
 
 ---
