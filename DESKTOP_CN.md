@@ -1,18 +1,38 @@
-# P-Accept · Codex 桌面版
+# P-Accept · Codex Desktop
 
-在 Codex 桌面端打开包含本文件、AGENTS.md 和 desktop.py 的文件夹，直接发消息，例如
+此入口使用 v2.7 单阶段评审，核心代码在 `src/p_accept_desktop/`，与仓库中的 v3.0 命令行流程分开。两者共用论文目录和配置。桌面版不运行 v3.0 的 Oral / Award 第二阶段。
 
-> 用 P-Accept 评估“论文.pdf”投 ICLR 2026 的录用机会，优先自动下载。允许为本次评审按任务新建独立对话。
+## 快速开始
 
-若已有本地参考论文，可改用
+1. 用 Codex 桌面端打开包含 `desktop.py` 的仓库根目录，保留隐藏的 `.agents` 文件夹。
+2. 准备 Python 3.10 或更高版本。可以让 Codex 在虚拟环境中执行 `python -m pip install -r requirements-desktop.txt`。无需安装 Codex CLI 或提供模型 API 密钥。
+3. 在新对话里明确指定桌面技能。如果未自动发现，请让 Codex 读取 `.agents/skills/p-accept-desktop/SKILL.md` 后按其步骤操作。
 
-> 用 P-Accept 评估“论文.pdf”投 ICLR 2026。参考论文在“refs”文件夹，只用本地资料。分派评审前先告诉我需要多少新对话。
+> $p-accept-desktop 评估“论文.pdf”投 ICLR 2026 的录用机会。先尝试下载同领域录用论文，下载不足就给我清单。创建独立评审对话前请告诉我数量。
 
-## 运行方式
+已有本地 PDF 时可以说：
 
-- 仅项目内生效。原版 README、实验脚本和 shell 启动器保留供对照，桌面流程不调用它们。无需 Codex CLI、模型 API 密钥或 openai Python 包。需要本地 Python 3.10+ 和 requirements-desktop.txt 中的包。让 Codex 检查缺失依赖即可。
-- 自动模式使用会议、年份和主题关键词检索公开来源。手动模式指定已有参考目录，资料不足时只查随包目录。主对话负责核实来源。PDF 能通过格式和相似度检查，并不证明它已录用。
-- 下载不足时打开运行目录中的 SUGGESTED_PAPERS_TO_DOWNLOAD.md，按其中的路径补充 PDF，回复“已补齐，继续上次评估”。未收录的年份或网络不可用时可能没有候选条目。为避免重复请求，每次运行只自动下载一次。
-- 评审按 11 个图文分析、3 个综合排名、15 个分项排名、6 个双向比较分批交接。每个任务使用一个不继承历史的新会话。主对话申请授权后使用桌面对话能力。若当前客户端不能创建或访问同一目录，在同项目新对话中粘贴对应 handoff.txt 全文，每个任务单独开一个。各批完成后回主对话说“继续”。无需自己编写 JSON。
-- 独立对话仍可能共享项目文件或记忆。匿名化和任务限定不能保证硬隔离。评审材料会交由当前桌面模型处理，不是离线本地推理。运行目录含原始路径、匿名图文、评审结果和报告，请勿公开。开始评审后不要替换论文、移动项目或同时恢复同一运行。
-- 输出 report.pdf、report.md 和 report.json。
+> $p-accept-desktop 使用 refs 文件夹中的参考论文评估“论文.pdf”投 ICLR 2026，只用本地参考资料。
+
+## 评审和恢复
+
+自动模式可能联网查询会议、主题关键词和公开论文。手动模式指定本地参考目录。资料不足时查看运行目录中的 SUGGESTED_PAPERS_TO_DOWNLOAD.md，按提示补充 PDF，再告诉主对话“继续上次评估”。如果没有匹配目录，清单可能没有候选链接。请核实参考文献的年份、研究方向和录用记录。
+
+默认分四批生成 35 个评审任务，分别为 11 份图文分析、3 次综合排名、15 次分项排名和 6 次双向比较。每个任务单独开启对话。若客户端无法自动创建新对话，在同一项目新对话中粘贴对应 handoff.txt 的内容。独立对话仍可能共享项目文件，无法保证权限隔离。盲审材料会交给桌面模型处理。
+
+运行目录的 status.json 记录进度。needs_references 表示资料不足，needs_reviews 表示有待评审或需修正的回包，complete 表示已生成 report.pdf、report.md 和 report.json。评审开始后请勿替换论文或移动项目。不要把运行目录、稿件或回包提交到公开仓库。
+
+原版权重尚未针对桌面模型重新校准，分数仅供参考。
+
+## English quick start
+
+Open the repository root in Codex Desktop. Use Python 3.10+ and install dependencies with
+`python -m pip install -r requirements-desktop.txt`. No model API key or Codex CLI is required.
+If the skill is not discovered, ask Codex to read `.agents/skills/p-accept-desktop/SKILL.md`.
+
+> $p-accept-desktop Evaluate draft.pdf for ICLR 2026 using the papers in refs. Ask before starting separate review conversations.
+
+The v2.7 workflow uses 35 review tasks by default. If automatic chat creation is unavailable, copy each handoff.txt into its own fresh project chat. Supply missing PDFs from the suggested list, then ask the main chat to resume. The model sees anonymized materials. Separate chats do not enforce filesystem isolation. Keep the run directory private. Desktop probabilities use the original weights without model-specific validation. The v3.0 Oral/Award stage is excluded.
+
+For a local smoke test with synthetic PDFs and simulated answers, install pytest and run
+`python -X utf8 -m pytest -q tests/test_desktop.py`. This does not require a live model.

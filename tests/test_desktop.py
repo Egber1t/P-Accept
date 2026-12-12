@@ -5,7 +5,7 @@ import pymupdf
 import pytest
 
 import desktop
-from p_accept.evaluators.desktop_adapter import read_json, validate, write_json
+from p_accept_desktop.evaluators.desktop_adapter import read_json, validate, write_json
 
 
 def make_pdf(path, i):
@@ -41,9 +41,9 @@ def response(req):
 def test_roundtrip(tmp_path, monkeypatch):
     def forbidden(*a, **kw):
         pytest.fail("Model or download attempted")
-    monkeypatch.setattr("p_accept.cli.create_evaluator", forbidden)
-    monkeypatch.setattr("p_accept.fetchers.datasets.fetch_venue_references", forbidden)
-    monkeypatch.setattr("p_accept.pdf_report._find_chrome_binary", lambda: None)
+    monkeypatch.setattr("p_accept_desktop.cli.create_evaluator", forbidden)
+    monkeypatch.setattr("p_accept_desktop.fetchers.datasets.fetch_venue_references", forbidden)
+    monkeypatch.setattr("p_accept_desktop.pdf_report._find_chrome_binary", lambda: None)
     root = tmp_path / "评估 1"
     refs = tmp_path / "refs"
     refs.mkdir()
@@ -89,7 +89,7 @@ def test_missing_references(tmp_path, monkeypatch):
     def unavailable(**kwargs):
         attempts.append(1)
         raise OSError("fixture offline")
-    monkeypatch.setattr("p_accept.fetchers.datasets.fetch_venue_references", unavailable)
+    monkeypatch.setattr("p_accept_desktop.fetchers.datasets.fetch_venue_references", unavailable)
     pdf = tmp_path / "graph.pdf"
     make_pdf(pdf, 0)
     root = tmp_path / "run"
@@ -110,5 +110,5 @@ def test_missing_references(tmp_path, monkeypatch):
 
 
 def test_local_catalog_does_not_substitute_previous_year():
-    from p_accept.evaluators.desktop_adapter import DesktopEvaluator
+    from p_accept_desktop.evaluators.desktop_adapter import DesktopEvaluator
     assert DesktopEvaluator(".", local_only=True).suggest("ICLR", 2099, topic="graph learning") == []

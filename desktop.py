@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
-from p_accept.cli import build_parser, cmd_evaluate
-from p_accept.evaluators.desktop_adapter import DesktopEvaluator, Pending, read_json, write_json
+from p_accept_desktop.cli import build_parser, cmd_evaluate
+from p_accept_desktop.evaluators.desktop_adapter import DesktopEvaluator, Pending, read_json, write_json
 
 
 def run(root):
