@@ -20,9 +20,7 @@
 
 默认分四批生成 35 个评审任务，分别为 11 份图文分析、3 次综合排名、15 次分项排名和 6 次双向比较。每个任务单独开启对话。若客户端无法自动创建新对话，在同一项目新对话中粘贴对应 handoff.txt 的内容。独立对话仍可能共享项目文件，无法保证权限隔离。盲审材料会交给桌面模型处理。
 
-运行目录的 status.json 记录进度。needs_references 表示资料不足，needs_reviews 表示有待评审或需修正的回包，complete 表示已生成 report.pdf、report.md 和 report.json。评审开始后请勿替换论文或移动项目。不要把运行目录、稿件或回包提交到公开仓库。
-
-原版权重尚未针对桌面模型重新校准，分数仅供参考。
+运行目录的 status.json 记录进度。needs_references 表示资料不足，needs_reviews 表示有待评审或需修正的回包，complete 表示已生成 report.pdf、report.md 和 report.json。评审开始后请勿替换论文或移动项目。
 
 ## English quick start
 
