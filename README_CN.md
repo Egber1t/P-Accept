@@ -16,6 +16,13 @@
 
 </div>
 
+### Codex 桌面版（v2.7 流程）
+
+用 Codex 桌面端打开仓库，指定 `$p-accept-desktop` 即可使用本地 Python 和独立对话进行盲审。
+此入口沿用 v2.7 单阶段流程，共用仓库的论文目录和校准文件，无需 Codex CLI 或模型 API 密钥。
+桌面版不包含 v3.0 的 Oral / Award 第二阶段。[安装与使用示例](DESKTOP_CN.md)。
+
+
 ---
 
 ![P-Accept 核心实测效果一览](figures/hero_summary_zh.png)

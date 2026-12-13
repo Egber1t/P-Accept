@@ -1,0 +1,656 @@
+"""Command-line interface for P-Accept: fetch-refs, blind, evaluate, calibrate, report."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import yaml
+
+from p_accept_desktop.blind import (
+    RawPaper,
+    _strip_preamble_keep_from_abstract,
+    blind_paper,
+    blind_pdf_file,
+    compute_equalized_cohort_budget,
+    create_sealed_pool,
+    render_blind_page_montages,
+)
+from p_accept_desktop.calibration import (
+    DEFAULT_FORWARD_YEAR_RECENCY_OFFSET,
+    FEATURE_COLUMNS,
+    FEATURE_COLUMNS_V2,
+    PriorAdjustedCalibrator,
+    classify_positioning,
+    predict_fused_with_ci,
+)
+from p_accept_desktop.dossier import TechnicalDossier, extract_dossier
+from p_accept_desktop.evaluators import CheckpointStore, create_evaluator
+from p_accept_desktop.fetchers import (
+    extract_candidate_topic_query,
+    fetch_arxiv_references,
+    fetch_openalex_references,
+    fetch_venue_references,
+    load_local_pdf_dir,
+    suggest_same_field_papers,
+)
+from p_accept_desktop.presets import (
+    download_preset_peers,
+    is_valid_pdf,
+    list_presets,
+    min_pages_for_venue,
+    normalize_venue_name,
+    read_peer_provenance,
+    search_preset_peers,
+)
+from p_accept_desktop.ranking import (
+    DIMENSIONS,
+    DIMENSIONS_V2,
+    DirectPairwiseResult,
+    run_comparative_ranking,
+    run_direct_pairwise_verification,
+)
+from p_accept_desktop.protocol import (
+    MIN_PEER_PAGES,
+    STANDARD_MIN_K,
+    audit_reference_pool,
+    build_protocol_receipt,
+    format_protocol_block_error,
+    validate_protocol_args,
+)
+from p_accept_desktop.report import format_report_markdown
+
+DEFAULT_VENUES_YAML = Path(__file__).resolve().parents[2] / "configs" / "venues.yaml"
+DEFAULT_WEIGHTS_V1_JSON = Path(__file__).resolve().parents[2] / "configs" / "calibration_weights_codex_gpt-6.2-sol.json"
+DEFAULT_WEIGHTS_V2_JSON = Path(__file__).resolve().parents[2] / "configs" / "calibration_weights_v2_codex_gpt-6.2-sol.json"
+DEFAULT_WEIGHTS_PW_JSON = Path(__file__).resolve().parents[2] / "configs" / "calibration_weights_v25_pairwise_sol.json"
+DEFAULT_WEIGHTS_JSON = DEFAULT_WEIGHTS_V2_JSON if DEFAULT_WEIGHTS_V2_JSON.exists() else DEFAULT_WEIGHTS_V1_JSON
+
+
+def lookup_venue_params(
+    venue: str, year: int | None = None, venues_yaml: Path = DEFAULT_VENUES_YAML
+) -> tuple[float, float | None, float | None]:
+    """Resolve (accept_rate pi_v, noise_ratio_v, n_reviewers) from configs/venues.yaml."""
+    if not venues_yaml.exists():
+        return 0.25, None, None
+    cfg = yaml.safe_load(venues_yaml.read_text(encoding="utf-8")) or {}
+    venues = cfg.get("venues") or {}
+    key_map = {k.lower(): k for k in venues}
+    canon = key_map.get(venue.strip().lower())
+    if not canon:
+        return 0.25, None, None
+    vinfo = venues[canon]
+    pi_v = float(vinfo.get("default_accept_rate", 0.25))
+    noise_v = float(vinfo["noise_ratio_v"]) if "noise_ratio_v" in vinfo else None
+    n_rev = float(vinfo["n_reviewers"]) if "n_reviewers" in vinfo else None
+    if year is not None and isinstance(vinfo.get("by_year"), dict):
+        yinfo = vinfo["by_year"].get(year) or vinfo["by_year"].get(str(year))
+        if isinstance(yinfo, dict):
+            if "accept_rate" in yinfo:
+                pi_v = float(yinfo["accept_rate"])
+            if "noise_ratio_v" in yinfo:
+                noise_v = float(yinfo["noise_ratio_v"])
+            if "n_reviewers" in yinfo:
+                n_rev = float(yinfo["n_reviewers"])
+    return pi_v, noise_v, n_rev
+
+
+def lookup_venue_accept_rate(venue: str, year: int | None = None, venues_yaml: Path = DEFAULT_VENUES_YAML) -> float:
+    """Resolve historical venue acceptance rate pi_v from configs/venues.yaml."""
+    return lookup_venue_params(venue, year=year, venues_yaml=venues_yaml)[0]
+
+
+def _load_candidate(path: Path) -> RawPaper:
+    if path.suffix.lower() == ".pdf":
+        return blind_pdf_file(path, paper_id=f"CAND_{path.stem}", label="candidate")
+    text = path.read_text(encoding="utf-8")
+    return RawPaper(
+        paper_id=f"CAND_{path.stem}",
+        title=path.stem,
+        raw_text=text,
+        source_path=str(path),
+        label="candidate",
+    )
+
+
+def _select_pairwise_anchors(
+    ref_ordered_keys: list[str],
+    ref_blind_map: dict[str, str],
+    n_anchors: int = 3,
+) -> list[tuple[str, str]]:
+    """Select stratified accepted anchor peers (#2, #5, #8 for K=10) for head-to-head verification."""
+    keys = [k for k in ref_ordered_keys if k in ref_blind_map]
+    if not keys:
+        keys = list(ref_blind_map.keys())
+    n = len(keys)
+    if n <= n_anchors:
+        return [(k, ref_blind_map[k]) for k in keys]
+    quantiles = (0.15, 0.45, 0.78) if n_anchors == 3 else np.linspace(0.15, 0.85, n_anchors)
+    picked: list[str] = []
+    for q in quantiles:
+        idx = int(min(n - 1, max(0, round(float(q) * (n - 1)))))
+        if keys[idx] not in picked:
+            picked.append(keys[idx])
+    for k in keys:
+        if len(picked) >= n_anchors:
+            break
+        if k not in picked:
+            picked.append(k)
+    return [(k, ref_blind_map[k]) for k in picked[:n_anchors]]
+
+
+def _run_single_model_stages(
+    model_spec: str,
+    cand: RawPaper,
+    cand_blind_text: str,
+    cand_imgs: list[str] | None,
+    refs: list[RawPaper],
+    ref_blind_texts: list[str],
+    ref_imgs_list: list[list[str] | None],
+    *,
+    prompt_ver: str,
+    permutations: int,
+    seed: int,
+    workers: int,
+    ckpt: CheckpointStore | None,
+    independent_dims: bool = True,
+    desktop=None,
+) -> tuple[TechnicalDossier, Any]:
+    """Run parallel Stage A dossiers and Stage B blind multi-permutation ranking for one evaluator."""
+    evaluator = desktop or create_evaluator(model_spec)
+    all_jobs: list[tuple[str, str, list[str] | None]] = [(cand.paper_id, cand_blind_text, cand_imgs)]
+    for r, r_txt, r_imgs in zip(refs, ref_blind_texts, ref_imgs_list):
+        all_jobs.append((r.paper_id, r_txt, r_imgs))
+
+    dossiers_by_id: dict[str, TechnicalDossier] = {}
+    if workers <= 1:
+        for pid, txt, imgs in all_jobs:
+            dossiers_by_id[pid] = extract_dossier(
+                pid, txt, evaluator, checkpoint=ckpt, prompt_version=prompt_ver, image_paths=imgs
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {
+                ex.submit(
+                    extract_dossier,
+                    pid,
+                    txt,
+                    evaluator,
+                    checkpoint=ckpt,
+                    prompt_version=prompt_ver,
+                    image_paths=imgs,
+                ): pid
+                for pid, txt, imgs in all_jobs
+            }
+            for fut in as_completed(futs):
+                pid = futs[fut]
+                dossiers_by_id[pid] = fut.result()
+
+    cand_dossier = dossiers_by_id[cand.paper_id]
+    ref_dossiers = [dossiers_by_id[r.paper_id] for r in refs]
+    rank_res = run_comparative_ranking(
+        cand_dossier,
+        ref_dossiers,
+        evaluator,
+        n_permutations=permutations,
+        seed=seed,
+        checkpoint=ckpt,
+        prompt_version=prompt_ver,
+        workers=workers,
+        independent_dims=independent_dims,
+    )
+    return cand_dossier, rank_res
+
+
+def cmd_evaluate(args: argparse.Namespace) -> int:
+    override_reason = (getattr(args, "allow_nonstandard_protocol", None) or "").strip()
+    arg_deviations = validate_protocol_args(args)
+    if arg_deviations and not override_reason:
+        print(
+            format_protocol_block_error(
+                title="Non-standard P-Accept evaluation flags detected.",
+                violations=arg_deviations,
+                next_steps=[
+                    "Run with the Standard Protocol defaults (K>=10, M>=3, topic_matched, vision ON, independent aspect forks ON, bidirectional pairwise ON).",
+                    'Or, ONLY after explicit user approval, re-run with: --allow-nonstandard-protocol "<user-approved reason>"',
+                ],
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    use_v2 = getattr(args, "pipeline", "v2") == "v2"
+    prompt_ver = "v3_full_veto" if use_v2 else "v2_forensic"
+    max_chars = args.max_chars if args.max_chars is not None else (70000 if use_v2 else 16000)
+    use_vision = use_v2 and not getattr(args, "no_vision", False)
+    use_pairwise = use_v2 and not getattr(args, "no_pairwise", False)
+    workers = max(1, int(getattr(args, "workers", 6)))
+
+    desktop = getattr(args, "desktop", None)
+    cand_path = Path(args.candidate)
+    cand = _load_candidate(cand_path)
+    cand_query_text = f"{cand.title}\n{cand.abstract or cand.raw_text[:2500]}".strip()
+    ref_selection = getattr(args, "ref_selection", "topic_matched")
+    prior_yr = int(getattr(args, "ref_year", None) or ((args.year - 1) if args.year else 2025))
+    required_k = max(STANDARD_MIN_K, int(args.k)) if not override_reason else max(3, int(args.k))
+
+    auto_fetched = False
+    if args.refs_dir:
+        refs_dir = Path(args.refs_dir)
+    else:
+        auto_fetched = True
+        safe_v = "".join(ch if ch.isalnum() else "_" for ch in args.venue.strip()) or "venue"
+        refs_dir = Path(f"./refs_{safe_v}_{prior_yr}")
+        eff_topic = (getattr(args, "ref_topic", "") or "").strip()
+        if not eff_topic and ref_selection == "topic_matched":
+            eff_topic = extract_candidate_topic_query(cand, max_terms=5)
+        min_pages = min_pages_for_venue(args.venue)
+        existing = [path for path in refs_dir.glob("*.pdf") if is_valid_pdf(path.read_bytes(), min_pages)]
+        if len(existing) < required_k:
+            print(
+                f"[0/4] Auto-fetching {required_k} same-field prior-year accepted {args.venue} ({prior_yr}) papers "
+                f"(subfield: {eff_topic or 'venue-wide'}) via presets, OpenAlex, or arXiv into {refs_dir}..."
+            )
+            fetch = desktop.fetch if desktop else fetch_venue_references
+            fetch(
+                venue=args.venue,
+                year=prior_yr,
+                out_dir=refs_dir,
+                count=required_k,
+                topic=eff_topic,
+                candidate_text=(cand.abstract or cand.raw_text) if ref_selection == "topic_matched" else "",
+                candidate_title=cand.title,
+                seed=args.seed,
+            )
+
+    peer_provenance = read_peer_provenance(refs_dir)
+    # Load a small buffer when the local folder has >K papers so rejected duplicates/short PDFs don't underfill K
+    raw_refs = load_local_pdf_dir(
+        refs_dir,
+        venue=args.venue,
+        limit=max(required_k + 5, int(args.k) + 5),
+        candidate_text=cand_query_text if ref_selection == "topic_matched" else "",
+        strategy=ref_selection,
+        seed=args.seed,
+        prefer_verified=auto_fetched,
+        skip_invalid=desktop is not None,
+    )
+    pool_audit = audit_reference_pool(
+        cand,
+        raw_refs,
+        required_k=required_k,
+        ref_selection=ref_selection,
+        min_pages=min_pages_for_venue(args.venue) if auto_fetched else MIN_PEER_PAGES,
+        peer_provenance=peer_provenance,
+    )
+    # Trim audited pool down to exact target K (preserving top topic-matched order)
+    target_k = int(args.k)
+    if len(pool_audit.valid_refs) > target_k:
+        pool_audit.valid_refs = pool_audit.valid_refs[:target_k]
+        pool_audit.peer_audits = pool_audit.peer_audits[:target_k]
+        sims_trimmed = [p.topic_similarity for p in pool_audit.peer_audits]
+        pool_audit.mean_topic_similarity = round(float(np.mean(sims_trimmed)), 4) if sims_trimmed else 0.0
+        pool_audit.min_topic_similarity = round(float(np.min(sims_trimmed)), 4) if sims_trimmed else 0.0
+    refs = pool_audit.valid_refs
+
+    pool_blocked = (len(refs) < required_k) or (pool_audit.low_relevance and not override_reason)
+    if pool_blocked:
+        eff_topic = (getattr(args, "ref_topic", "") or "").strip() or extract_candidate_topic_query(cand, max_terms=5)
+        suggest = desktop.suggest if desktop else suggest_same_field_papers
+        suggestions = suggest(
+            args.venue,
+            prior_yr,
+            topic=eff_topic,
+            candidate_text=cand.abstract or cand.raw_text,
+            candidate_title=cand.title,
+            limit=max(required_k, 10) + (len(refs) if desktop else 0),
+        )
+        violations = list(pool_audit.issues) or [
+            f"Only {len(refs)}/{required_k} valid same-field prior-year accepted peers available for {args.venue} {prior_yr}."
+        ]
+        next_steps = [
+            f"Download at least {required_k} same-field accepted {args.venue} {prior_yr} PDFs into {refs_dir} and re-run with --refs-dir {refs_dir}.",
+            'Or, ONLY if the user explicitly approves a smaller or non-same-field reference pool, re-run with --allow-nonstandard-protocol "<user-approved reason>".',
+        ]
+        print(
+            format_protocol_block_error(
+                title=f"Reference pool audit failed for {args.venue} {prior_yr} (subfield: '{eff_topic}').",
+                violations=violations,
+                next_steps=next_steps,
+            ),
+            file=sys.stderr,
+        )
+        if desktop:
+            desktop.download_list(refs_dir, suggestions, refs, required_k, args.venue, prior_yr, violations)
+            return 2
+        if suggestions:
+            refs_dir.mkdir(parents=True, exist_ok=True)
+            sug_md = [f"# Suggested {args.venue} {prior_yr} Same-Field Papers to Download\n"]
+            print(f"\nClosest same-field {args.venue} {prior_yr} accepted papers:", file=sys.stderr)
+            for idx_s, s in enumerate(suggestions, start=1):
+                line = f"  {idx_s}. {s['title']} — {s['url']}"
+                print(line, file=sys.stderr)
+                sug_md.append(f"{idx_s}. **{s['title']}** — {s['url']}")
+            sug_file = refs_dir / "SUGGESTED_PAPERS_TO_DOWNLOAD.md"
+            sug_file.write_text("\n".join(sug_md) + "\n", encoding="utf-8")
+            print(f"\nSaved download list to: {sug_file}", file=sys.stderr)
+        return 2
+
+    # Strict blind sanitization & audit using cryptographically shuffled neutral Paper_01..Paper_N IDs
+    # (NEVER expose "Candidate" vs "Ref_01" in blind headers or montage directory names!)
+    import secrets as _secrets
+
+    all_raw_items: list[tuple[bool, RawPaper, Path | None]] = [(True, cand, cand_path)]
+    for r in refs:
+        all_raw_items.append((False, r, Path(r.source_path) if r.source_path else None))
+    _rng_blind = _secrets.SystemRandom()
+    if desktop:
+        desktop.shuffle(all_raw_items)
+    else:
+        _rng_blind.shuffle(all_raw_items)
+
+    # Enforce strict modality symmetry: only attach vision montages if candidate is a PDF
+    if use_vision and cand_path.suffix.lower() != ".pdf":
+        use_vision = False
+
+    # Equalize cohort text & montage budgets to the reference venue's actual page format
+    # (prevents e.g. a 13-page draft from overwhelming 6-page DAC/ASP-DAC peers by 2x length & 3x figures!)
+    eff_max_chars, eff_max_montages = compute_equalized_cohort_budget(
+        refs, max_body_chars=max_chars, max_montages=3
+    )
+    if eff_max_chars < max_chars or eff_max_montages < 3:
+        print(
+            f"[0.5/4] Equalized cohort budget to {eff_max_chars:,} chars & {eff_max_montages} montage(s) "
+            f"to match {args.venue} reference page format."
+        )
+
+    blind_by_pid: dict[str, str] = {}
+    slot_by_pid: dict[str, int] = {}
+    for slot_idx, (_, raw_p, _) in enumerate(all_raw_items, start=1):
+        bp = blind_paper(raw_p, f"Paper_{slot_idx:02d}", max_body_chars=eff_max_chars, include_title=False, strict=True)
+        blind_by_pid[raw_p.paper_id] = bp.blind_text
+        slot_by_pid[raw_p.paper_id] = slot_idx
+
+    cand_blind_text = blind_by_pid[cand.paper_id]
+    ref_blind_texts = [blind_by_pid[r.paper_id] for r in refs]
+    ref_blind_map = {r.paper_id: blind_by_pid[r.paper_id] for r in refs}
+
+    if getattr(args, "no_cache", False):
+        ckpt = None
+    elif args.checkpoint:
+        ckpt = CheckpointStore(args.checkpoint)
+    else:
+        ckpt = CheckpointStore(Path.home() / ".cache" / "p-accept" / "eval_cache.jsonl")
+    models_to_run = [args.model]
+    if getattr(args, "ensemble_model", None):
+        models_to_run.append(args.ensemble_model)
+
+    print(
+        f"[1/4] Extracting blind Stage A technical dossiers ({1 + len(refs)} papers, "
+        f"pipeline={'v2.5' if use_pairwise else ('v2' if use_v2 else 'v1')}, vision={use_vision}, workers={workers})..."
+    )
+    with tempfile.TemporaryDirectory(prefix="p_accept_montages_") as mdir:
+        imgs_by_pid: dict[str, list[str] | None] = {}
+        for _, raw_p, src_p in all_raw_items:
+            slot_idx = slot_by_pid[raw_p.paper_id]
+            if use_vision and src_p is not None and src_p.suffix.lower() == ".pdf" and src_p.exists():
+                m_paths = render_blind_page_montages(
+                    src_p, Path(mdir) / f"doc_{slot_idx:02d}", max_montages=eff_max_montages
+                )
+                imgs_by_pid[raw_p.paper_id] = [str(mp) for mp in m_paths]
+            else:
+                imgs_by_pid[raw_p.paper_id] = None
+
+        cand_imgs = imgs_by_pid[cand.paper_id]
+        ref_imgs_list = [imgs_by_pid[r.paper_id] for r in refs]
+
+        use_indep = not getattr(args, "joint_dims", False)
+        dim_mode = "KV-cached independent aspect forks" if use_indep else "joint 6-dim"
+        print(
+            f"[2/4] Running Stage B blind multi-permutation ranking "
+            f"(K={len(refs)}, M={args.permutations}, {dim_mode}, workers={workers})..."
+        )
+        per_model_results: list[tuple[str, TechnicalDossier, Any]] = []
+        for m_spec in models_to_run:
+            c_dos, r_res = _run_single_model_stages(
+                m_spec,
+                cand,
+                cand_blind_text,
+                cand_imgs,
+                refs,
+                ref_blind_texts,
+                ref_imgs_list,
+                prompt_ver=prompt_ver,
+                permutations=args.permutations,
+                seed=args.seed,
+                workers=workers,
+                ckpt=ckpt,
+                independent_dims=use_indep,
+                desktop=desktop,
+            )
+            per_model_results.append((m_spec, c_dos, r_res))
+
+    primary_dossier = per_model_results[0][1]
+    primary_rank = per_model_results[0][2]
+
+    pairwise_res: DirectPairwiseResult | None = None
+    if use_pairwise:
+        anchors = _select_pairwise_anchors(primary_rank.ref_ordered_keys, ref_blind_map, n_anchors=3)
+        use_bidir = not getattr(args, "no_swap_pairwise", False)
+        duel_mode = "bidirectional A/B+B/A" if use_bidir else "single-order"
+        print(
+            f"[3/4] Running Stage C parallel direct Advocate+Skeptic pairwise verification "
+            f"({len(anchors)} anchors, {duel_mode}, workers={workers})..."
+        )
+        primary_eval = desktop or create_evaluator(args.model)
+        pairwise_res = run_direct_pairwise_verification(
+            cand.paper_id,
+            cand_blind_text,
+            anchors,
+            primary_eval,
+            seed=args.seed,
+            checkpoint=ckpt,
+            bidirectional=use_bidir,
+            workers=workers,
+        )
+    else:
+        print("[3/4] Skipping Stage C direct pairwise verification (--no-pairwise or v1 pipeline).")
+
+    print("[4/4] Applying OpenReview-calibrated Bayesian prior-odds & venue-noise model...")
+    default_w = DEFAULT_WEIGHTS_V2_JSON if (use_v2 and DEFAULT_WEIGHTS_V2_JSON.exists()) else DEFAULT_WEIGHTS_V1_JSON
+    weights_path = Path(args.weights) if args.weights else default_w
+    if not weights_path.exists():
+        print(f"Calibration weights not found at {weights_path}. Run calibration first.", file=sys.stderr)
+        return 1
+    cal = PriorAdjustedCalibrator.load(weights_path)
+
+    yaml_pi, noise_v, n_rev = lookup_venue_params(args.venue, year=args.year)
+    pi_v = float(args.accept_rate) if args.accept_rate is not None else yaml_pi
+    if getattr(args, "no_noise_scaling", False):
+        noise_v, n_rev = None, None
+
+    # Average peer-anchored features across ensemble models if --ensemble-model was provided
+    def _extract_feat(rk: Any) -> dict[str, float]:
+        return rk.feature_dict_v2() if "r_veto_resistance" in cal.feature_names else rk.feature_dict()
+
+    if len(per_model_results) == 1:
+        feat_dict = _extract_feat(primary_rank)
+        perm_std = primary_rank.perm_std_overall
+    else:
+        fdicts = [_extract_feat(r) for _, _, r in per_model_results]
+        feat_dict = {k: float(np.mean([fd[k] for fd in fdicts])) for k in fdicts[0]}
+        perm_std = float(np.mean([r.perm_std_overall for _, _, r in per_model_results]))
+
+    # Apply forward-year recency-drift correction when comparing against prior-year peers
+    # (0.0 automatically if user explicitly passes --ref-year == --year).
+    raw_rec_off = getattr(args, "recency_offset", None)
+    if raw_rec_off is not None:
+        recency_offset = float(raw_rec_off)
+    elif args.year is not None and getattr(args, "ref_year", None) is not None and int(args.ref_year) >= int(args.year):
+        recency_offset = 0.0
+    else:
+        recency_offset = DEFAULT_FORWARD_YEAR_RECENCY_OFFSET
+
+    pw_weights_path = Path(args.pairwise_weights) if getattr(args, "pairwise_weights", None) else DEFAULT_WEIGHTS_PW_JSON
+    if pairwise_res is not None and pw_weights_path.exists():
+        cal_pw = PriorAdjustedCalibrator.load(pw_weights_path)
+        cal_pred = predict_fused_with_ci(
+            cal,
+            cal_pw,
+            feat_dict,
+            {"pw_win_rate": pairwise_res.pw_win_rate, "pw_margin_mean": pairwise_res.pw_margin_mean},
+            venue_accept_rate=pi_v,
+            alpha_pw=float(getattr(args, "pairwise_alpha", 0.35)),
+            venue_noise_ratio=noise_v,
+            venue_n_reviewers=n_rev,
+            recency_logit_offset=recency_offset,
+            k_refs=len(refs),
+            perm_std_overall=perm_std,
+            seed=args.seed,
+        )
+    else:
+        cal_pred = cal.predict_with_ci(
+            feat_dict,
+            venue_accept_rate=pi_v,
+            venue_noise_ratio=noise_v,
+            venue_n_reviewers=n_rev,
+            recency_logit_offset=recency_offset,
+            k_refs=len(refs),
+            perm_std_overall=perm_std,
+            seed=args.seed,
+        )
+
+    # Apply Stage A forensic veto consistency guard to positioning tier
+    eff_v = cal.train_noise_ratio if noise_v is None else float(noise_v)
+    eff_m = cal.train_n_reviewers if n_rev is None else float(n_rev)
+    cal_pred["positioning"] = classify_positioning(
+        cal_pred["p_accept"],
+        pi_v,
+        fatal_flaw_severity=primary_dossier.dossier.get("fatal_flaw_severity"),
+        champion_strength=primary_dossier.dossier.get("champion_strength"),
+        p_single_shot=cal_pred.get("p_single_shot"),
+        venue_noise_ratio=eff_v,
+        venue_n_reviewers=eff_m,
+        ai_noise_var=cal.ai_noise_var,
+    )
+
+    protocol_receipt = build_protocol_receipt(
+        deviations=arg_deviations,
+        override_reason=override_reason or None,
+        k_refs=len(refs),
+        permutations=int(args.permutations),
+        pipeline="v2.5" if pairwise_res is not None else ("v2" if use_v2 else "v1"),
+        ref_selection=ref_selection,
+        ref_source="auto_openalex_arxiv" if auto_fetched else f"local:{refs_dir.name}",
+        ref_year=prior_yr,
+        vision=use_vision,
+        independent_dims=use_indep,
+        pairwise=pairwise_res is not None,
+        bidirectional_pairwise=bool(pairwise_res is not None and not getattr(args, "no_swap_pairwise", False)),
+        noise_scaling=not getattr(args, "no_noise_scaling", False),
+        blinding_audit_passed=True,
+        pool_audit=pool_audit,
+    )
+
+    if desktop:
+        protocol_receipt.update(compliant=None, offline_isolated=None, blinding_audit_passed=None,
+                                status_label="Desktop review | isolation and calibration not verified",
+                                desktop=True)
+    display_title = cand.title.strip() if (cand.title and cand.title.strip()) else cand_path.name
+    report_md = format_report_markdown(
+        display_title,
+        args.venue,
+        primary_rank,
+        cal_pred,
+        primary_dossier.dossier,
+        pairwise_res=pairwise_res,
+        ensemble_models=[r.model for _, _, r in per_model_results] if len(per_model_results) > 1 else None,
+        venue_noise_info=(noise_v, n_rev),
+        protocol_audit=protocol_receipt,
+    )
+    out_raw = Path(args.out) if args.out else Path(f"./{cand_path.stem}_p_accept_report.pdf")
+    out_raw.parent.mkdir(parents=True, exist_ok=True)
+    md_out = out_raw.with_suffix(".md") if out_raw.suffix.lower() in {".pdf", ".json"} else out_raw
+    json_out = md_out.with_suffix(".json")
+    pdf_out = out_raw if out_raw.suffix.lower() == ".pdf" else md_out.with_suffix(".pdf")
+
+    md_out.write_text(report_md, encoding="utf-8")
+    payload: dict[str, Any] = {
+        "candidate": str(cand_path),
+        "candidate_title": display_title,
+        "venue": args.venue,
+        "year": args.year,
+        "ref_year": prior_yr,
+        "pipeline": "v2.5" if pairwise_res is not None else ("v2" if use_v2 else "v1"),
+        "venue_noise_info": {"noise_ratio_v": noise_v, "n_reviewers": n_rev},
+        "protocol_audit": protocol_receipt,
+        "reference_pool": protocol_receipt["references"],
+        "calibration": cal_pred,
+        "ranking": primary_rank.to_dict(),
+        "dossier": primary_dossier.dossier,
+    }
+    if pairwise_res is not None:
+        payload["pairwise"] = pairwise_res.to_dict()
+    if len(per_model_results) > 1:
+        payload["ensemble_rankings"] = [r.to_dict() for _, _, r in per_model_results]
+    json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    saved_msg = f"Saved report to {md_out} and JSON to {json_out}"
+    if not getattr(args, "no_pdf", False):
+        from p_accept_desktop.pdf_report import render_report_pdf
+
+        pdf_lang = str(getattr(args, "lang", "en") or "en")
+        engine = render_report_pdf(payload, pdf_out, lang=pdf_lang, engine="matplotlib" if desktop else "auto")
+        saved_msg += f" and PDF ({engine}, {pdf_lang}) to {pdf_out}"
+    print(saved_msg)
+    print("\n" + report_md)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="command", required=True)
+    p_eval = sub.add_parser("evaluate", help="Run full blind peer-anchored evaluation & calibrated P(Accept)")
+    p_eval.add_argument("--candidate", required=True, help="Path to candidate PDF or Markdown")
+    p_eval.add_argument("--refs-dir", default=None, help="Directory of prior-year accepted PDFs (if omitted, auto-fetches via presets, OpenAlex, or arXiv!)")
+    p_eval.add_argument("--ref-year", type=int, default=None, help="Prior year for auto-fetched references (default: year - 1)")
+    p_eval.add_argument("--ref-topic", default="", help="Optional topic keyword override (auto-extracted from draft by default)")
+    p_eval.add_argument("--ref-selection", choices=["topic_matched", "random"], default="topic_matched", help="Peer selection strategy: topic_matched (same subfield, default) or random (venue-wide)")
+    p_eval.add_argument("--venue", required=True, help="Target venue name (e.g., ICLR, NeurIPS, ICML, CVPR, ISCA, or any custom venue)")
+    p_eval.add_argument("--year", type=int, default=None, help="Optional target venue year")
+    p_eval.add_argument("--accept-rate", type=float, default=None, help="Override historical acceptance rate pi_v in (0,1)")
+    p_eval.add_argument("--k", type=int, default=10, help="Reference pool size K (default: 10)")
+    p_eval.add_argument("--permutations", type=int, default=3, help="Number of blind permutations M (default: 3)")
+    p_eval.add_argument("--model", default="desktop:session", help="Offline evaluator spec, e.g. codex:gpt-6.2-sol, openai:<model>, gemini:<model>, deepseek:<model>")
+    p_eval.add_argument("--ensemble-model", default=None, help="Optional second offline evaluator for 2-model ensembling (e.g., codex:gpt-6.2-astra)")
+    p_eval.add_argument("--pipeline", choices=["v1", "v2"], default="v2", help="Pipeline version: v2 (v2.5 70k + vision + veto + pairwise + noise scaling, default) or v1 (16k text-only)")
+    p_eval.add_argument("--no-vision", action="store_true", help="Disable blind-masked PDF page images in v2")
+    p_eval.add_argument("--joint-dims", action="store_true", help="Rank all 6 aspects in one joint JSON call instead of default KV-cached independent aspect forks")
+    p_eval.add_argument("--no-pairwise", action="store_true", help="Disable Stage C 3-anchor direct full-paper Advocate+Skeptic pairwise verification")
+    p_eval.add_argument("--no-swap-pairwise", action="store_true", help="Run single-order instead of bidirectional A/B+B/A swapped pairwise duels in Stage C")
+    p_eval.add_argument("--pairwise-alpha", type=float, default=0.35, help="Fusion weight on direct pairwise LLR (default: 0.35)")
+    p_eval.add_argument("--pairwise-weights", default=None, help="Path to standalone pairwise calibrator JSON")
+    p_eval.add_argument("--no-noise-scaling", action="store_true", help="Disable Arbuzov et al. (2026) venue committee-noise slope scaling")
+    p_eval.add_argument("--recency-offset", type=float, default=None, help="Logit recency-drift correction vs prior-year peers (default: -0.25; 0.0 for same-year pools)")
+    p_eval.add_argument("--weights", default=None, help="Path to listwise calibration_weights.json")
+    p_eval.add_argument("--max-chars", type=int, default=None, help="Max body chars (default: 70000 for v2, 16000 for v1)")
+    p_eval.add_argument("--workers", type=int, default=6, help="Parallel workers for Stage A/B/C calls (default: 6)")
+    p_eval.add_argument("--seed", type=int, default=42)
+    p_eval.add_argument("--checkpoint", default=None, help="Optional JSONL cache file (default: ~/.cache/p-accept/eval_cache.jsonl)")
+    p_eval.add_argument("--no-cache", action="store_true", help="Disable persistent content-hashed dossier/ranking cache")
+    p_eval.add_argument("--no-pdf", action="store_true", help="Skip automatic PDF report generation alongside Markdown/JSON")
+    p_eval.add_argument("--lang", choices=["en", "zh"], default="en", help="PDF report language: en (English, default) or zh (Simplified Chinese)")
+    p_eval.add_argument(
+        "--allow-nonstandard-protocol",
+        default=None,
+        metavar="REASON",
+        help="Explicit user-approved reason required to deviate from Standard Protocol (K>=10, M>=3, topic_matched, vision, independent dims, bidirectional pairwise)",
+    )
+    p_eval.add_argument("--out", default=None, help="Output report path (.md or .pdf; writes .md, .json, and dashboard .pdf)")
+    return p

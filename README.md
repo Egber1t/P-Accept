@@ -16,6 +16,14 @@
 
 </div>
 
+### Codex Desktop (v2.7 workflow)
+
+Open the repository in Codex Desktop and select the `$p-accept-desktop` skill.
+It runs the v2.7 single-stage review with local Python and separate desktop conversations.
+It uses the repository's reference catalogs and calibration files. No Codex CLI or model API key is required.
+The v3.0 Oral/Award stage is excluded. [Setup and examples](DESKTOP_CN.md#english-quick-start).
+
+
 ---
 
 ![P-Accept At-a-Glance Benchmark Results](figures/hero_summary.png)
